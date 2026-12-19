@@ -875,6 +875,7 @@ $('#shSort').addEventListener('change', async e => {
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { hiddenAt = Date.now(); return; }
+  checkAppUpdate();
   if (Date.now() - hiddenAt > CATALOG_MAX_AGE) refreshCatalog().then(() => watchPrices(currentPriceKeys()));
 });
 
@@ -890,6 +891,17 @@ document.addEventListener('visibilitychange', () => {
   openShared();
 })();
 
+// Mise à jour de l'appli : sur iPhone, rouvrir l'appli la reprend sans la recharger, donc une nouvelle version ne serait jamais lancée.
+// À chaque ouverture / retour dans l'appli on vérifie s'il existe une nouvelle version ; si oui, elle prend la main et la page se recharge toute seule.
+let swReg = null;
+const checkAppUpdate = () => swReg?.update().catch(() => {});
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  const hadController = !!navigator.serviceWorker.controller;   // premier lancement : pas de rechargement
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return;
+    reloading = true; location.reload();
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => { swReg = r; checkAppUpdate(); }).catch(() => {});
+  setInterval(() => { if (!document.hidden) checkAppUpdate(); }, 30 * 60 * 1000);
 }
