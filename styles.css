@@ -134,6 +134,7 @@ main { padding: 6px 12px 16px; }
 .pk-meta { flex: 1; display: flex; flex-direction: column; min-width: 0; font-size: .9rem; }
 .pk-item .btn { flex: none; padding: 8px 14px; }
 .badge.SCN { background: #ffd43b; } .badge-inline.SCN { background: #ffd43b; }
+.badge.A30, .badge-inline.A30 { background: #ffa94d; }
 button, .tile, .tab { touch-action: manipulation; }
 body { -webkit-user-select: none; user-select: none; }
 input { -webkit-user-select: text; user-select: text; }
