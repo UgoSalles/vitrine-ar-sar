@@ -91,6 +91,19 @@ async function pool(items, size, fn) {
 }
 const days = (a, b) => (a && b) ? Math.abs((Date.parse(a) - Date.parse(b)) / DAY) : 250;
 
+// Pour les extensions toutes récentes, TCGdex met souvent plusieurs semaines à renseigner le n° de Pokédex des cartes.
+// On le retrouve alors depuis le nom français (« Méga-Rayquaza‑ex », « Zoroark-ex de N », « Ogerpon Masque du Puits »…).
+// Les cartes Dresseur ne correspondent à aucun Pokémon et restent ignorées.
+let dexNames = null;
+const cleanName = s => norm(s).replace(/[‐-―−]/g, '-').replace(/[’`]/g, "'").replace(/\s+/g, ' ').trim();
+function dexFromName(name) {
+  if (!dexNames) { dexNames = new Map(); for (const [n, nm] of Object.entries(pokedex)) dexNames.set(cleanName(nm), +n); }
+  const strip = x => x.replace(/^(mega|primo)[- ]/, '').replace(/[- ](ex|gx|v|vmax|vstar|v-union|lv\.x|break|prime)$/, '').replace(/ [xy]$/, '').trim();
+  const words = strip(cleanName(name || '').split(/ de | d'| du | des /)[0]).split(' ');
+  for (let k = words.length; k >= 1; k--) { const n = dexNames.get(strip(words.slice(0, k).join(' '))); if (n) return [n]; }
+  return [];
+}
+
 async function fetchCatalog() {
   const gqlQuery = '{' + RARITIES.map((r, i) =>
     `r${i}: cards(filters:{rarity:${JSON.stringify(r.en)}}, pagination:{page:1,itemsPerPage:3000}) { id dexId illustrator image localId }`
@@ -117,13 +130,14 @@ async function fetchCatalog() {
   const illus = new Map();                                // clé d'entrée -> illustrateur normalisé (sert à rapprocher les langues)
   const matchable = new Map();                            // clé (pokémon+illustrateur+type) -> entrées françaises
   for (const c of raw) {
-    const m = en.get(c.id);
-    if (!m || !m.dexId?.length || !c.image) continue;     // dresseurs & co : ignorés
+    const m = en.get(c.id) || {};
+    const dex = m.dexId?.length ? m.dexId : dexFromName(c.name);
+    if (!dex.length || !c.image) continue;                // dresseurs & co : ignorés
     const s = c.id.slice(0, c.id.lastIndexOf('-'));
-    const e = { k: c.id, d: m.dexId, n: c.name, r: c.code, v: { fr: { id: c.id, i: c.image, l: c.localId, s } } };
+    const e = { k: c.id, d: dex, n: c.name, r: c.code, v: { fr: { id: c.id, i: c.image, l: c.localId, s } } };
     if (m.image) e.v.en = { id: c.id, i: m.image, l: c.localId, s };
     cards.push(e); illus.set(e.k, norm(m.illustrator || ''));
-    const key = `${[...m.dexId].sort().join('.')}|${norm(m.illustrator || '')}|${c.code}`;
+    const key = `${[...dex].sort().join('.')}|${norm(m.illustrator || '')}|${c.code}`;
     if (!matchable.has(key)) matchable.set(key, []);
     matchable.get(key).push(e);
   }
@@ -690,7 +704,7 @@ function applyCatalog(newCat, announce) {
   if (tab === 'wish') renderWish();
   if (sheetCtx && !$('#sheet').hidden) renderSheet(true);
   if (announce && fresh.length) {
-    const sets = [...new Set(fresh.map(c => setName(c.s)))];
+    const sets = [...new Set(fresh.map(c => setName(prefV(c).s)))];
     toast(`🆕 ${fresh.length} nouvelle${fresh.length > 1 ? 's' : ''} carte${fresh.length > 1 ? 's' : ''} : ${sets.slice(0, 3).join(', ')}`, 7000);
   }
 }
