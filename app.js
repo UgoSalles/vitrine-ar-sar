@@ -15,7 +15,7 @@ const LNAME = { fr: 'Français', ja: 'Japonais', en: 'Anglais' };
 const LCODE = { fr: 'FR', ja: 'JP', en: 'EN' };
 const ARTWORK = n => `https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/${n}.png`;
 const MIN_DEX = 1025;
-const CATALOG_VERSION = 4;
+const CATALOG_VERSION = 5;               // à incrémenter quand la forme du catalogue change : l'ancien reste affiché et il est mis à jour tout de suite
 const DATA_V = 5;                         // à incrémenter quand un fichier de data/ change (évite qu'un navigateur garde l'ancienne version en cache)
 const CATALOG_MAX_AGE = 10 * 60 * 1000;   // pas de re-téléchargement du catalogue en dessous de 10 min
 const PRICE_TTL = 30 * 60 * 1000;         // un prix est considéré frais 30 min
@@ -44,7 +44,7 @@ let legacy = [];                          // cartes d'avant Écarlate et Violet 
 let jaBase = { meta: {}, sets: {} };      // métadonnées des cartes japonaises connues (data/ja-meta.json)
 let jaMeta = store.get('jaMeta', {});     // idem, ajouts faits sur cet appareil
 let catalog = store.get('catalog', null); // { v, t, cards: [entrées], sets: {...} }
-if (catalog && catalog.v !== CATALOG_VERSION) catalog = null;
+if (catalog && catalog.v !== CATALOG_VERSION) { if (catalog.v >= 4 && Array.isArray(catalog.cards)) catalog.t = 0; else catalog = null; }
 let custom = store.get('custom', []);     // cartes ajoutées à la main (propres à cet appareil)
 let owned = new Set(migrate(store.get('owned', [])));   // variantes possédées
 let wish = new Set(migrate(store.get('wish', [])));     // variantes recherchées (une variante = possédée OU recherchée)
@@ -74,18 +74,28 @@ const imgAttrs = (e, lang, q = 'low') => `src="${hasImg(e.v[lang]) ? imgOf(e.v[l
 const imgOf = (v, q = 'low') => v.u ? v.u[q === 'low' ? 0 : 1] : v.i ? `${v.i}/${q}.webp` : 'icons/card-back.svg';
 // Le français et l'anglais partagent la même fiche Cardmarket (donc le même prix) : on ne la charge qu'une fois.
 const pkey = (e, l) => (l === 'en' && e.v.fr) ? vk(e, 'fr') : vk(e, l);
-const visible = e => !typeFilter || (typeFilter === 'A30' ? !!e.y30 : e.r === typeFilter);   // « 30 ANS » = tout ce qui vient du 30ᵉ anniversaire, AR comprises
+const is30 = e => !!e.y30 || e.r === 'A30' || /^30th/.test(e.v.fr?.s || '') || PROMOS_30.includes(e.v.fr?.id) || /^ja:(M6a|MF)$/.test(e.v.ja?.s || '');
+const visible = e => !typeFilter || (typeFilter === 'A30' ? is30(e) : e.r === typeFilter);   // « 30 ANS » = tout ce qui vient du 30ᵉ anniversaire, AR comprises
 const setInfo = sid => catalog?.sets[sid] || extraSets[sid];
 const setName = sid => { const s = setInfo(sid); return s ? s.n : sid.replace(/^ja:/, ''); };
 const setDate = sid => setInfo(sid)?.d || '';
 const dexName = n => pokedex[n] || byDex.get(n)?.[0]?.n.replace(/\s+(ex|EX|V|VMAX|VSTAR)$/, '') || `Pokémon #${n}`;
 
 // ---------- Réseau ----------
+// TCGdex limite parfois le débit et le réseau mobile coupe : on réessaie deux fois avant d'abandonner.
 async function getJSON(url, opts) {
-  const r = await fetch(url, opts);
-  if (!r.ok) throw new Error(`${r.status} ${url}`);
-  return r.json();
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const r = await fetch(url, opts);
+      if (r.ok) return await r.json();
+      if (r.status !== 429 && r.status < 500 || attempt >= 2) throw new Error(`${r.status} ${url}`);
+    } catch (e) { if (attempt >= 2 || /^\d{3} /.test(e.message)) throw e; }
+    await new Promise(res => setTimeout(res, 800 * (attempt + 1) ** 2));
+  }
 }
+// Mise à jour du catalogue « incomplète » : un téléchargement a échoué. Dans ce cas on ne retire RIEN de l'ancien catalogue (voir mergeCatalog).
+let catalogOK = true, baseOK = true;      // baseOK : fichiers data/ de l'appli bien chargés
+const miss = fb => () => { catalogOK = false; return fb; };
 async function pool(items, size, fn) {
   const q = items.slice();
   await Promise.all(Array.from({ length: Math.min(size, q.length) }, async () => { while (q.length) await fn(q.shift()); }));
@@ -106,14 +116,15 @@ function dexFromName(name) {
 }
 
 async function fetchCatalog() {
+  catalogOK = baseOK;
   const gqlQuery = '{' + RARITIES.map((r, i) =>
     `r${i}: cards(filters:{rarity:${JSON.stringify(r.en)}}, pagination:{page:1,itemsPerPage:3000}) { id dexId illustrator image localId }`
   ).join(' ') + '}';
   const [frLists, gql, frSetsList, jaLists] = await Promise.all([
     Promise.all(RARITIES.map(r => getJSON(`${API}/fr/cards?rarity=${encodeURIComponent(r.fr)}`))),
-    getJSON(`${API}/graphql`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: gqlQuery }) }).catch(() => null),
-    getJSON(`${API}/fr/sets`).catch(() => []),
-    Promise.all(RARITIES.map(r => getJSON(`${API}/ja/cards?rarity=${encodeURIComponent(r.en)}`))).catch(() => null),
+    getJSON(`${API}/graphql`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: gqlQuery }) }).catch(miss(null)),
+    getJSON(`${API}/fr/sets`).catch(miss([])),
+    Promise.all(RARITIES.map(r => getJSON(`${API}/ja/cards?rarity=${encodeURIComponent(r.en)}`))).catch(miss(null)),
   ]);
 
   // Métadonnées anglaises (même identifiants que le français) : n° de Pokédex, illustrateur, image anglaise.
@@ -124,7 +135,7 @@ async function fetchCatalog() {
   frLists.forEach((list, i) => { for (const c of list) raw.push({ ...c, code: RARITIES[i].code }); });
   const unknown = raw.filter(c => !en.has(c.id));
   await pool(unknown, 6, async c => {                     // carte absente de GraphQL (retard de synchro)
-    try { const d = await getJSON(`${API}/fr/cards/${c.id}`); en.set(c.id, { id: c.id, dexId: d.dexId || [], illustrator: d.illustrator || '', image: null, localId: c.localId, r: c.code }); } catch { /* retenté au prochain lancement */ }
+    try { const d = await getJSON(`${API}/fr/cards/${c.id}`); en.set(c.id, { id: c.id, dexId: d.dexId || [], illustrator: d.illustrator || '', image: null, localId: c.localId, r: c.code }); } catch { catalogOK = false; }
   });
 
   const cards = [];
@@ -169,7 +180,7 @@ async function fetchCatalog() {
       try {
         const d = await getJSON(`${API}/ja/cards/${id}`);
         jaMeta[id] = [d.dexId || [], d.illustrator || '', d.localId, d.set.id, d.name, d.category === 'Pokemon' ? 'Pokemon' : 'T'];
-      } catch { /* retenté au prochain lancement */ }
+      } catch { catalogOK = false; }
     });
     store.set('jaMeta', jaMeta);
     const ja = [];
@@ -235,7 +246,7 @@ async function fetchCatalog() {
       }
     }
   }
-  await addFullSets(cards, sets);
+  try { await addFullSets(cards, sets); } catch (e) { catalogOK = false; console.warn('30 ans', e); }
   return { v: CATALOG_VERSION, t: Date.now(), cards, sets };
 }
 
@@ -261,12 +272,12 @@ async function addFullSets(cards, sets) {
   let g, frSets, frPromo, jaSets;
   try {
     [g, frPromo, frSets, jaSets] = await Promise.all([
-      getJSON(`${API}/graphql`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: q }) }).catch(() => null),
-      getJSON(`${API}/fr/sets/mep`).catch(() => null),
-      Promise.all(FULL_SETS.map(s => getJSON(`${API}/fr/sets/${s}`).catch(() => null))),
-      Promise.all(FULL_SETS_JA.map(s => getJSON(`${API}/ja/sets/${s}`).catch(() => null))),
+      getJSON(`${API}/graphql`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: q }) }).catch(miss(null)),
+      getJSON(`${API}/fr/sets/mep`).catch(miss(null)),
+      Promise.all(FULL_SETS.map(s => getJSON(`${API}/fr/sets/${s}`).catch(miss(null)))),
+      Promise.all(FULL_SETS_JA.map(s => getJSON(`${API}/ja/sets/${s}`).catch(miss(null)))),
     ]);
-  } catch { return; }
+  } catch { catalogOK = false; return; }
   const todo = [], frPool = [];                            // frPool : cartes françaises « 30 ans » + infos pour y rattacher le japonais
   const add = (c, s, m, r) => {
     let e = have.get(c.id);
@@ -303,7 +314,7 @@ async function addFullSets(cards, sets) {
       const d = await getJSON(`${API}/en/cards/${v.id}`);
       const pid = Object.values(d.pricing?.tcgplayer || {}).find(x => x?.productId)?.productId;
       if (pid) v.u = tcgplayerImg(pid);
-    } catch { /* retenté au prochain lancement */ }
+    } catch { catalogOK = false; }
   });
   for (const f of frPool) { const v = f.e.v.fr; if (v?.u && !f.e.v.en) f.e.v.en = { ...v }; }   // image TCGplayer = carte anglaise ; FR et EN partagent la fiche Cardmarket
 
@@ -322,7 +333,7 @@ async function addFullSets(cards, sets) {
     try {
       const d = await getJSON(`${API}/ja/cards/${c.id}`);
       jaMeta[c.id] = [d.dexId || [], d.illustrator || '', d.localId, d.set.id, d.name, d.category === 'Pokemon' ? 'Pokemon' : 'T', d.rarity || ''];
-    } catch { /* retenté au prochain lancement */ }
+    } catch { catalogOK = false; }
   });
   store.set('jaMeta', jaMeta);
   const lnum = l => /^\d+$/.test(l) ? +l : 1e4;
@@ -351,7 +362,7 @@ async function fetchPromos(frSetsList, sets) {
     const q = '{' + promoSets.map((s, i) => `p${i}: cards(filters:{id:${JSON.stringify(s + '-')}}, pagination:{page:1,itemsPerPage:3000}) { id dexId illustrator image }`).join(' ') + '}';
     const [g, ...frSets] = await Promise.all([
       getJSON(`${API}/graphql`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: q }) }),
-      ...promoSets.map(s => getJSON(`${API}/fr/sets/${s}`).catch(() => null)),
+      ...promoSets.map(s => getJSON(`${API}/fr/sets/${s}`).catch(miss(null))),
     ]);
     const frCards = new Map();
     promoSets.forEach((s, i) => {
@@ -368,7 +379,7 @@ async function fetchPromos(frSetsList, sets) {
         out.get(key).push(p);
       }
     });
-  } catch (e) { console.warn('promos', e); }
+  } catch (e) { catalogOK = false; console.warn('promos', e); }
   return out;
 }
 // Entrée « promo » : version française/anglaise (même fiche Cardmarket) + version japonaise.
@@ -382,8 +393,8 @@ async function promoEntry(p, j, prev) {
     try {
       const d = await getJSON(`${API}/en/cards/${p.id}`);
       const pid = Object.values(d.pricing?.tcgplayer || {}).find(x => x?.productId)?.productId;
-      if (pid) v.u = [`https://tcgplayer-cdn.tcgplayer.com/product/${pid}_200w.jpg`, `https://tcgplayer-cdn.tcgplayer.com/product/${pid}_400w.jpg`];
-    } catch { /* retenté au prochain lancement */ }
+      if (pid) v.u = tcgplayerImg(pid);
+    } catch { catalogOK = false; }
   }
   const e = { k: p.id, d: p.d, n: p.n || (pokedex[p.d[0]] || j.n) + (/ex$/i.test(j.n) ? '-ex' : ''), r: 'PRM', v: { fr: v, ja: jaVariant(j) } };
   if (p.en) e.v.en = { id: p.id, i: p.en, l: p.l, s: p.s };
@@ -891,12 +902,42 @@ function paintMenuInfo() {
   const n = (l) => catalog.cards.filter(c => c.v[l]).length;
   $('#menuInfo').textContent = `${catalog.cards.length} cartes (FR ${n('fr')} · JP ${n('ja')} · EN ${n('en')}) · catalogue du ${new Date(catalog.t).toLocaleString('fr-FR')}`;
 }
+// Le nouveau catalogue ne doit JAMAIS faire disparaître une carte de la collection ou de la wish list.
+// - Mise à jour incomplète (un téléchargement a échoué) : tout ce que l'ancien catalogue avait et que le nouveau n'a pas est gardé.
+// - Mise à jour complète : on garde quand même toute carte possédée ou recherchée qui aurait disparu.
+function mergeCatalog(oldCat, newCat, complete) {
+  if (!oldCat?.cards) return newCat;
+  const byK = new Map(newCat.cards.map(e => [e.k, e]));
+  const vers = new Set();
+  for (const e of newCat.cards) for (const l of LANGS) if (e.v[l]) vers.add(vkey(l, e.v[l].id));
+  const mine = k => owned.has(k) || wish.has(k);
+  let kept = 0;
+  for (const o of oldCat.cards) {
+    const lost = LANGS.filter(l => o.v[l] && !vers.has(vkey(l, o.v[l].id)) && (!complete || mine(vkey(l, o.v[l].id))));
+    if (!lost.length) continue;
+    const n = byK.get(o.k);
+    if (n) { for (const l of lost) if (!n.v[l]) { n.v[l] = o.v[l]; vers.add(vkey(l, o.v[l].id)); kept++; } }
+    else {
+      const c = { ...o, v: {} };
+      for (const l of lost) { c.v[l] = o.v[l]; vers.add(vkey(l, o.v[l].id)); }
+      newCat.cards.push(c); byK.set(c.k, c); kept++;
+    }
+  }
+  newCat.sets = { ...(oldCat.sets || {}), ...newCat.sets };
+  if (kept) console.info(`catalogue : ${kept} carte(s) de l'ancien catalogue conservée(s)`);
+  return newCat;
+}
 let loadingCatalog = false;
 async function refreshCatalog({ force = false, announce = true } = {}) {
   if (loadingCatalog) return;
   if (!force && catalog && Date.now() - catalog.t < CATALOG_MAX_AGE) return;
   loadingCatalog = true;
-  try { applyCatalog(await fetchCatalog(), announce && !!catalog); }
+  try {
+    const fresh = await fetchCatalog();
+    const merged = mergeCatalog(catalog, fresh, catalogOK);
+    if (!catalogOK) merged.t = Date.now() - CATALOG_MAX_AGE;   // incomplet : on réessaiera au prochain retour dans l'appli
+    applyCatalog(merged, announce && !!catalog);
+  }
   catch (e) {
     console.warn(e);
     if (!catalog) $('#loading').innerHTML = 'Impossible de charger le catalogue.<br><br><button class="btn" id="retry">Réessayer</button>';
@@ -1059,9 +1100,9 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- Démarrage ----------
 (async function init() {
-  try { pokedex = await getJSON(`data/pokedex.json?v=${DATA_V}`); } catch { pokedex = {}; }
-  try { legacy = (await Promise.all(['legacy-alt', 'legacy-gallery', 'legacy-promo', 'legacy-scenes'].map(f => getJSON(`data/${f}.json?v=${DATA_V}`)))).flat(); } catch { legacy = []; }
-  try { jaBase = await getJSON(`data/ja-meta.json?v=${DATA_V}`); } catch { /* sans la base japonaise embarquée : détails récupérés un par un */ }
+  try { pokedex = await getJSON(`data/pokedex.json?v=${DATA_V}`); } catch { pokedex = {}; baseOK = false; }
+  try { legacy = (await Promise.all(['legacy-alt', 'legacy-gallery', 'legacy-promo', 'legacy-scenes'].map(f => getJSON(`data/${f}.json?v=${DATA_V}`)))).flat(); } catch { legacy = []; baseOK = false; }
+  try { jaBase = await getJSON(`data/ja-meta.json?v=${DATA_V}`); } catch { baseOK = false; /* sans la base japonaise embarquée : détails récupérés un par un */ }
   if (catalog) { buildIndex(); renderDex(); $('#loading').hidden = true; updateCounts(); paintMenuInfo(); openShared(); }
   paintBackup();
   await refreshCatalog({ announce: true });
