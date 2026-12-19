@@ -16,7 +16,7 @@ const LCODE = { fr: 'FR', ja: 'JP', en: 'EN' };
 const ARTWORK = n => `https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/${n}.png`;
 const MIN_DEX = 1025;
 const CATALOG_VERSION = 4;
-const DATA_V = 4;                         // à incrémenter quand un fichier de data/ change (évite qu'un navigateur garde l'ancienne version en cache)
+const DATA_V = 5;                         // à incrémenter quand un fichier de data/ change (évite qu'un navigateur garde l'ancienne version en cache)
 const CATALOG_MAX_AGE = 10 * 60 * 1000;   // pas de re-téléchargement du catalogue en dessous de 10 min
 const PRICE_TTL = 30 * 60 * 1000;         // un prix est considéré frais 30 min
 const DAY = 86400000;
@@ -74,7 +74,7 @@ const imgAttrs = (e, lang, q = 'low') => `src="${hasImg(e.v[lang]) ? imgOf(e.v[l
 const imgOf = (v, q = 'low') => v.u ? v.u[q === 'low' ? 0 : 1] : v.i ? `${v.i}/${q}.webp` : 'icons/card-back.svg';
 // Le français et l'anglais partagent la même fiche Cardmarket (donc le même prix) : on ne la charge qu'une fois.
 const pkey = (e, l) => (l === 'en' && e.v.fr) ? vk(e, 'fr') : vk(e, l);
-const visible = e => !typeFilter || e.r === typeFilter;
+const visible = e => !typeFilter || (typeFilter === 'A30' ? !!e.y30 : e.r === typeFilter);   // « 30 ANS » = tout ce qui vient du 30ᵉ anniversaire, AR comprises
 const setInfo = sid => catalog?.sets[sid] || extraSets[sid];
 const setName = sid => { const s = setInfo(sid); return s ? s.n : sid.replace(/^ja:/, ''); };
 const setDate = sid => setInfo(sid)?.d || '';
@@ -239,49 +239,105 @@ async function fetchCatalog() {
   return { v: CATALOG_VERSION, t: Date.now(), cards, sets };
 }
 
-// Extensions affichées en entier (toutes les cartes Pokémon, pas seulement les AR/SAR) : le 30ᵉ anniversaire et sa Collection Classique.
+// ---------- 30ᵉ anniversaire : affiché EN ENTIER (toutes les cartes Pokémon, pas seulement les AR/SAR) ----------
+// Français/anglais : l'extension 30ᵉ Anniversaire, sa Collection Classique et les promos « 30th Celebration » (coffrets : Mentali-ex, Noctali-ex…).
+// Japonais : « 30th CELEBRATION » (M6a) et le coffret « Premium Deck Set Mentali & Noctali » (MF), rattachés aux cartes françaises.
+// Toutes ces cartes portent le drapeau y30 (filtre « 30 ANS »). Les AR/SAR gardent leur type et passent en tête des fiches.
 const FULL_SETS = ['30th', '30th-c'];
+const FULL_SETS_JA = ['M6a', 'MF'];
+const PROMOS_30 = Array.from({ length: 17 }, (_, i) => 'mep-' + String(94 + i).padStart(3, '0'));   // MEP 094 à 110 : promos « 30th Celebration »
+const tcgplayerImg = pid => [`https://tcgplayer-cdn.tcgplayer.com/product/${pid}_200w.jpg`, `https://tcgplayer-cdn.tcgplayer.com/product/${pid}_400w.jpg`];
+const rarTier = r => /special|futur/i.test(r || '') ? 2 : /illustration/i.test(r || '') ? 1 : 0;
+const REGIONS = [['alola', 'アローラ'], ['galar', 'ガラル'], ['hisui', 'ヒスイ'], ['paldea', 'パルデア']];
+const regionOf = n => (REGIONS.find(([fr, ja]) => norm(n).includes(fr) || String(n).includes(ja)) || [''])[0];
+const SUFFIX = { ex: 'ex', gx: 'gx', v: 'v', vmax: 'vmax', vstar: 'vstar', break: 'break', turbo: 'break', legend: 'legend', legende: 'legend', g: 'g' };
+const suffixOf = n => { const m = String(n).match(/(ex|EX|GX|BREAK|VMAX|VSTAR|V|LEGEND|G)$/); const last = norm(String(n).split(/[\s\-‐-―]/).pop()); return SUFFIX[last] || (/[぀-ヿ]/.test(n) && m ? SUFFIX[m[1].toLowerCase()] : '') || ''; };
+
 async function addFullSets(cards, sets) {
-  const have = new Set(cards.map(e => e.k));
+  const have = new Map(cards.map(e => [e.k, e]));
   const prev = new Map((catalog?.cards || []).map(e => [e.k, e]));
-  const q = '{' + FULL_SETS.map((s, i) => `s${i}: cards(filters:{id:${JSON.stringify(s + '-')}}, pagination:{page:1,itemsPerPage:1000}) { id dexId illustrator rarity image }`).join(' ') + '}';
-  let g, frSets;
+  const q = '{' + FULL_SETS.map((s, i) => `s${i}: cards(filters:{id:${JSON.stringify(s + '-')}}, pagination:{page:1,itemsPerPage:1000}) { id dexId illustrator rarity image }`).join(' ')
+    + ' p: cards(filters:{id:"mep-"}, pagination:{page:1,itemsPerPage:1000}) { id dexId illustrator rarity image } }';
+  let g, frSets, frPromo, jaSets;
   try {
-    [g, ...frSets] = await Promise.all([
+    [g, frPromo, frSets, jaSets] = await Promise.all([
       getJSON(`${API}/graphql`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: q }) }).catch(() => null),
-      ...FULL_SETS.map(s => getJSON(`${API}/fr/sets/${s}`).catch(() => null)),
+      getJSON(`${API}/fr/sets/mep`).catch(() => null),
+      Promise.all(FULL_SETS.map(s => getJSON(`${API}/fr/sets/${s}`).catch(() => null))),
+      Promise.all(FULL_SETS_JA.map(s => getJSON(`${API}/ja/sets/${s}`).catch(() => null))),
     ]);
   } catch { return; }
-  const todo = [];
-  FULL_SETS.forEach((s, i) => {
-    const fs = frSets[i]; if (!fs) return;
-    sets[s] = { n: fs.name, d: fs.releaseDate || '' };
-    const en = new Map((g?.data?.[`s${i}`] || []).filter(c => c.id.startsWith(s + '-') && c.id.lastIndexOf('-') === s.length).map(c => [c.id, c]));
-    for (const c of fs.cards || []) {
-      if (have.has(c.id)) continue;                        // AR / SAR : déjà là (avec leur version japonaise)
-      const m = en.get(c.id) || {};
+  const todo = [], frPool = [];                            // frPool : cartes françaises « 30 ans » + infos pour y rattacher le japonais
+  const add = (c, s, m, r) => {
+    let e = have.get(c.id);
+    if (!e) {
       const d = m.dexId?.length ? m.dexId : dexFromName(c.name);
-      if (!d.length) continue;                             // dresseurs, objets : pas de Pokémon auquel les rattacher
-      const r = m.rarity === 'Illustration rare' ? 'AR' : m.rarity === 'Special illustration rare' ? 'SAR' : 'A30';
+      if (!d.length) return;                               // dresseurs, objets : pas de Pokémon auquel les rattacher
       const v = { id: c.id, l: c.localId, s };
-      const e = { k: c.id, d, n: c.name, r, v: { fr: v } };
+      e = { k: c.id, d, n: c.name, r, v: { fr: v } };
       if (c.image) v.i = c.image;
       else if (m.image) v.i = m.image;
       else if (prev.get(c.id)?.v.fr?.u) v.u = prev.get(c.id).v.fr.u;
       else todo.push(v);
       if (m.image) e.v.en = { id: c.id, i: m.image, l: c.localId, s };
-      cards.push(e); have.add(c.id);
+      cards.push(e); have.set(c.id, e);
     }
+    e.y30 = true;
+    frPool.push({ e, s, a: norm(m.illustrator || ''), t: rarTier(m.rarity), l: c.localId, reg: regionOf(m.name || c.name), suf: suffixOf(m.name || c.name) });
+  };
+  const enOf = (list, s) => new Map((list || []).filter(c => c.id.startsWith(s + '-') && c.id.lastIndexOf('-') === s.length).map(c => [c.id, c]));
+  FULL_SETS.forEach((s, i) => {
+    const fs = frSets[i]; if (!fs) return;
+    sets[s] = { n: fs.name, d: fs.releaseDate || '' };
+    const en = enOf(g?.data?.[`s${i}`], s);
+    for (const c of fs.cards || []) { const m = en.get(c.id) || {}; add(c, s, m, m.rarity === 'Illustration rare' ? 'AR' : m.rarity === 'Special illustration rare' ? 'SAR' : 'A30'); }
   });
-  // Cartes sans image chez TCGdex (Collection Classique) : image TCGplayer, retrouvée une seule fois puis gardée dans le catalogue.
+  if (frPromo) {
+    sets.mep = sets.mep || { n: frPromo.name, d: frPromo.releaseDate || '' };
+    const en = enOf(g?.data?.p, 'mep');
+    for (const c of frPromo.cards || []) if (PROMOS_30.includes(c.id)) add(c, 'mep', en.get(c.id) || {}, 'PRM');
+  }
+  // Images manquantes chez TCGdex (Collection Classique, promos) : image TCGplayer, retrouvée une seule fois puis gardée dans le catalogue.
   await pool(todo, 6, async v => {
     try {
       const d = await getJSON(`${API}/en/cards/${v.id}`);
       const pid = Object.values(d.pricing?.tcgplayer || {}).find(x => x?.productId)?.productId;
-      if (pid) v.u = [`https://tcgplayer-cdn.tcgplayer.com/product/${pid}_200w.jpg`, `https://tcgplayer-cdn.tcgplayer.com/product/${pid}_400w.jpg`];
+      if (pid) v.u = tcgplayerImg(pid);
     } catch { /* retenté au prochain lancement */ }
   });
-  for (let i = cards.length - 1; i >= 0; i--) if (todo.includes(cards[i].v.fr) && !hasImg(cards[i].v.fr)) cards.splice(i, 1);   // toujours pas d'image : pas affichée
+  for (const f of frPool) { const v = f.e.v.fr; if (v?.u && !f.e.v.en) f.e.v.en = { ...v }; }   // image TCGplayer = carte anglaise ; FR et EN partagent la fiche Cardmarket
+
+  // Japonais : chaque carte Pokémon des sets japonais du 30ᵉ est rattachée à SA carte française (même Pokémon, même illustrateur,
+  // même forme régionale, même suffixe ex/GX/BREAK…, Collection Classique avec Collection Classique). Elle s'affiche alors avec l'image française.
+  const usedJa = new Set(cards.filter(e => e.v.ja).map(e => e.v.ja.id));
+  for (const e of cards) if (FULL_SETS_JA.includes(e.v.ja?.s.slice(3))) e.y30 = true;
+  const meta = id => jaMeta[id] || jaBase.meta[id];
+  const jaCards = [];
+  FULL_SETS_JA.forEach((s, i) => {
+    const js = jaSets[i]; if (!js) return;
+    sets['ja:' + s] = sets['ja:' + s]?.d ? sets['ja:' + s] : { n: js.name, d: js.releaseDate || '' };
+    for (const c of js.cards || []) if (!usedJa.has(c.id)) jaCards.push({ id: c.id, l: c.localId, s, i: c.image || null });
+  });
+  await pool(jaCards.filter(c => !meta(c.id)), 6, async c => {
+    try {
+      const d = await getJSON(`${API}/ja/cards/${c.id}`);
+      jaMeta[c.id] = [d.dexId || [], d.illustrator || '', d.localId, d.set.id, d.name, d.category === 'Pokemon' ? 'Pokemon' : 'T', d.rarity || ''];
+    } catch { /* retenté au prochain lancement */ }
+  });
+  store.set('jaMeta', jaMeta);
+  const lnum = l => /^\d+$/.test(l) ? +l : 1e4;
+  jaCards.sort((a, b) => FULL_SETS_JA.indexOf(a.s) - FULL_SETS_JA.indexOf(b.s) || lnum(a.l) - lnum(b.l) || a.l.localeCompare(b.l));
+  const taken = new Set();
+  for (const c of jaCards) {
+    const m = meta(c.id);
+    if (!m || m[5] !== 'Pokemon' || !m[0].length) continue;
+    const dk = [...m[0]].sort().join('.'), a = norm(m[1]), t = rarTier(m[6]), classic = /classic/i.test(m[6] || ''), reg = regionOf(m[4]), suf = suffixOf(m[4]);
+    const cand = frPool.filter(f => !taken.has(f.e.k) && !f.e.v.ja && [...f.e.d].sort().join('.') === dk && similar(f.a, a)
+      && (f.s === '30th-c') === classic && f.reg === reg && f.suf === suf);
+    cand.sort((x, y) => (y.l === c.l) - (x.l === c.l) || Math.abs(x.t - t) - Math.abs(y.t - t) || (x.s === 'mep') - (y.s === 'mep') || lnum(x.l) - lnum(y.l));
+    if (cand.length) { taken.add(cand[0].e.k); cand[0].e.v.ja = jaVariant({ id: c.id, l: m[2], s: c.s, i: c.i }); }
+  }
+  for (let i = cards.length - 1; i >= 0; i--) if (noImage(cards[i])) cards.splice(i, 1);   // toujours aucune image : pas affichée
 }
 
 // Promos françaises/anglaises de l'ère Écarlate et Violet et suivantes (svp, mep, et les prochaines séries « …p »), indexées par Pokémon.
@@ -367,7 +423,8 @@ function buildIndex() {
     for (const d of e.d) { if (!byDex.has(d)) byDex.set(d, []); byDex.get(d).push(e); if (d > maxDex) maxDex = d; }
     if (!bySet.has(e.s)) bySet.set(e.s, []); bySet.get(e.s).push(e);
   }
-  const cmp = (a, b) => (setDate(a.s) || '9999').localeCompare(setDate(b.s) || '9999') || a.s.localeCompare(b.s) || numOf(a.l) - numOf(b.l);
+  const cmp = (a, b) => (a.r === 'A30') - (b.r === 'A30')   // les illustrations (AR, SAR…) d'abord, les cartes « normales » du 30ᵉ ensuite
+    || (setDate(a.s) || '9999').localeCompare(setDate(b.s) || '9999') || a.s.localeCompare(b.s) || numOf(a.l) - numOf(b.l);
   for (const list of byDex.values()) list.sort(cmp);
   for (const list of bySet.values()) list.sort((a, b) => numOf(a.l) - numOf(b.l));
 }
